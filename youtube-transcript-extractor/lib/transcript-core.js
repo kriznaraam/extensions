@@ -1,13 +1,27 @@
 /**
  * Shared, dependency-free transcript extraction core.
- * Loaded as a plain (non-module) script by content.js, popup.html, and
- * background.js (via importScripts), so it must not use `window`/`document`
- * directly except inside functions that are only ever called from a
- * document context (none of the functions below are).
+ * Loaded as a plain (non-module) script by content.js and popup.html, so it
+ * must not use `window`/`document` directly except inside functions that
+ * only ever run in a document context (none of the functions below are).
  *
  * Everything is attached to a single global, YTTranscriptCore, to keep the
- * three execution contexts (content script, popup, service worker) in sync
- * without a build step.
+ * two execution contexts (content script, popup) in sync without a build
+ * step.
+ *
+ * Three extraction tiers, tried in order (see getTranscriptForUrl):
+ *   1. Direct `timedtext` fetch off ytInitialPlayerResponse.captionTracks.
+ *      Fast, but as of 2025-2026 YouTube gates some caption tracks behind a
+ *      "Proof of Origin Token" (PoToken) check; when that's the case the
+ *      endpoint returns an empty HTTP 200 body instead of an error.
+ *   2. The `youtubei/v1/get_transcript` endpoint — the same internal API
+ *      YouTube's own "Show transcript" button calls. It is NOT gated by the
+ *      PoToken check that blocks (1), and everything it needs (API key,
+ *      client context, continuation params) is already embedded in the same
+ *      watch-page HTML fetched for tier 1, so no extra request or DOM
+ *      interaction is required. This tier only returns whatever language
+ *      YouTube's UI defaults to — it does not support picking a language.
+ *   3. (content.js only) Click YouTube's own transcript UI and scrape the
+ *      rendered panel. Last resort; needs a live tab.
  */
 (function (root) {
   'use strict';
@@ -68,7 +82,7 @@
     return res.text();
   }
 
-  // ---- Pulling ytInitialPlayerResponse out of the raw HTML -----------------
+  // ---- Pulling embedded JSON blobs out of the raw HTML -----------------------
 
   // Balanced-brace scan, string/escape aware. Regex alone can't safely grab
   // a JSON blob embedded in a much larger HTML document because the JSON
@@ -95,8 +109,10 @@
     return null;
   }
 
-  function extractPlayerResponse(html) {
-    const marker = 'ytInitialPlayerResponse';
+  // Finds `<marker> = {...}` (a `var X = {...};` style assignment) and
+  // returns the parsed object, or null if the marker or valid JSON isn't
+  // found.
+  function extractJsonAssignedTo(html, marker) {
     const markerIdx = html.indexOf(marker);
     if (markerIdx === -1) return null;
 
@@ -113,7 +129,67 @@
     }
   }
 
-  // ---- Caption track selection ----------------------------------------------
+  // Finds `"<key>":{...}` and returns the parsed object value.
+  function extractJsonValueForKey(html, key) {
+    const marker = '"' + key + '":';
+    const markerIdx = html.indexOf(marker);
+    if (markerIdx === -1) return null;
+
+    const braceIdx = html.indexOf('{', markerIdx + marker.length);
+    if (braceIdx === -1 || braceIdx > markerIdx + marker.length + 5) return null;
+
+    const jsonStr = extractBalancedJson(html, braceIdx);
+    if (!jsonStr) return null;
+
+    try {
+      return JSON.parse(jsonStr);
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function extractStringValueForKey(html, key) {
+    const re = new RegExp('"' + key + '":"([^"]+)"');
+    const m = html.match(re);
+    return m ? m[1] : null;
+  }
+
+  function extractPlayerResponse(html) {
+    return extractJsonAssignedTo(html, 'ytInitialPlayerResponse');
+  }
+
+  function extractInitialData(html) {
+    return extractJsonAssignedTo(html, 'ytInitialData') || extractJsonValueForKey(html, 'ytInitialData');
+  }
+
+  function extractInnertubeApiKey(html) {
+    return extractStringValueForKey(html, 'INNERTUBE_API_KEY') || extractStringValueForKey(html, 'innertubeApiKey');
+  }
+
+  function extractInnertubeContext(html) {
+    return extractJsonValueForKey(html, 'INNERTUBE_CONTEXT') || extractJsonValueForKey(html, 'innertubeContext');
+  }
+
+  // Recursively collects every value found under a given key name anywhere
+  // in a nested object/array. Used instead of hardcoded paths like
+  // `a.b.c.d` because YouTube's internal JSON nesting shifts between
+  // releases far more often than the key names themselves do.
+  function deepFindAll(obj, keyName, results, depth) {
+    results = results || [];
+    depth = depth || 0;
+    if (depth > 60 || !obj || typeof obj !== 'object') return results;
+    if (Array.isArray(obj)) {
+      for (const item of obj) deepFindAll(item, keyName, results, depth + 1);
+      return results;
+    }
+    for (const k of Object.keys(obj)) {
+      if (k === keyName) results.push(obj[k]);
+      else deepFindAll(obj[k], keyName, results, depth + 1);
+    }
+    return results;
+  }
+
+  // ---- Caption track selection (tier 1) --------------------------------------
 
   function getCaptionTracks(playerResponse) {
     return (
@@ -156,8 +232,6 @@
     return tracks.slice().sort((a, b) => score(b) - score(a))[0];
   }
 
-  // ---- Fetching + parsing the actual timedtext track -------------------------
-
   async function fetchTranscriptJson3(track) {
     const sep = track.baseUrl.includes('?') ? '&' : '?';
     const url = track.baseUrl + sep + 'fmt=json3';
@@ -171,7 +245,7 @@
 
     const text = await res.text();
     if (!text || !text.trim()) {
-      const err = new Error('TIMEDTEXT_EMPTY');
+      const err = new Error('TIMEDTEXT_EMPTY'); // the PoToken-gated case
       err.code = 'TIMEDTEXT_BLOCKED';
       throw err;
     }
@@ -203,6 +277,65 @@
           .trim(),
       }))
       .filter((e) => e.text.length > 0);
+  }
+
+  // ---- Tier 2: the youtubei/v1/get_transcript endpoint -----------------------
+
+  function findTranscriptParams(initialData) {
+    const endpoints = deepFindAll(initialData, 'getTranscriptEndpoint');
+    for (const ep of endpoints) {
+      if (ep && ep.params) return ep.params;
+    }
+    return null;
+  }
+
+  async function fetchTranscriptViaInnertube(apiKey, context, params) {
+    const url = 'https://www.youtube.com/youtubei/v1/get_transcript?key=' + encodeURIComponent(apiKey) + '&prettyPrint=false';
+    const headers = { 'Content-Type': 'application/json' };
+    const clientName = context && context.client && context.client.clientName;
+    const clientVersion = context && context.client && context.client.clientVersion;
+    if (clientName) headers['X-Youtube-Client-Name'] = clientName === 'WEB' ? '1' : clientName;
+    if (clientVersion) headers['X-Youtube-Client-Version'] = clientVersion;
+
+    const res = await fetch(url, {
+      method: 'POST',
+      credentials: 'include',
+      headers,
+      body: JSON.stringify({ context, params }),
+    });
+
+    if (!res.ok) {
+      const err = new Error('INNERTUBE_HTTP_' + res.status);
+      err.code = 'INNERTUBE_BLOCKED';
+      throw err;
+    }
+
+    let data;
+    try {
+      data = await res.json();
+    } catch (e) {
+      const err = new Error('INNERTUBE_PARSE_ERROR');
+      err.code = 'INNERTUBE_BLOCKED';
+      throw err;
+    }
+
+    const segmentRenderers = deepFindAll(data, 'transcriptSegmentRenderer');
+    const events = segmentRenderers
+      .map((seg) => {
+        const text = ((seg.snippet && seg.snippet.runs) || []).map((r) => r.text || '').join('').trim();
+        const startMs = parseInt(seg.startMs, 10) || 0;
+        const endMs = parseInt(seg.endMs, 10) || 0;
+        return { startMs, durMs: Math.max(0, endMs - startMs), text };
+      })
+      .filter((e) => e.text.length > 0);
+
+    if (!events.length) {
+      const err = new Error('INNERTUBE_NO_SEGMENTS');
+      err.code = 'INNERTUBE_BLOCKED';
+      throw err;
+    }
+
+    return events;
   }
 
   // ---- Top-level orchestration -----------------------------------------------
@@ -245,6 +378,8 @@
     }
 
     const tracks = getCaptionTracks(playerResponse);
+    const title = (playerResponse.videoDetails && playerResponse.videoDetails.title) || '';
+
     if (!tracks.length) {
       return {
         ok: false,
@@ -254,33 +389,62 @@
     }
 
     const track = pickBestTrack(tracks, opts.preferredLang);
+    const availableLanguages = tracks.map((t) => ({
+      code: t.languageCode,
+      name: trackDisplayName(t),
+      isAsr: t.kind === 'asr',
+    }));
 
-    let events;
+    // Tier 1: direct timedtext fetch.
     try {
-      events = await fetchTranscriptJson3(track);
-    } catch (e) {
+      const events = await fetchTranscriptJson3(track);
+      return {
+        ok: true,
+        videoId,
+        title,
+        language: track.languageCode,
+        languageName: trackDisplayName(track),
+        isAutoGenerated: track.kind === 'asr',
+        availableLanguages,
+        events,
+        sourceTier: 'timedtext',
+      };
+    } catch (tier1Err) {
+      // Fall through to tier 2 below.
+    }
+
+    // Tier 2: youtubei/v1/get_transcript, using data from the HTML we
+    // already fetched — no extra request or DOM interaction needed.
+    try {
+      const initialData = extractInitialData(html);
+      const apiKey = extractInnertubeApiKey(html);
+      const context = extractInnertubeContext(html);
+      const params = initialData ? findTranscriptParams(initialData) : null;
+
+      if (!initialData || !apiKey || !context || !params) {
+        throw new Error('INNERTUBE_PREREQS_MISSING');
+      }
+
+      const events = await fetchTranscriptViaInnertube(apiKey, context, params);
+      return {
+        ok: true,
+        videoId,
+        title,
+        language: null, // tier 2 returns whatever language YouTube's UI defaults to
+        languageName: null,
+        isAutoGenerated: null,
+        availableLanguages,
+        events,
+        sourceTier: 'innertube',
+      };
+    } catch (tier2Err) {
       return {
         ok: false,
         errorCode: 'TIMEDTEXT_BLOCKED',
         error:
-          'YouTube blocked the transcript request for this video (this can happen due to anti-bot protection on some videos). Try again in a moment, or use the "Get transcript" button on the video page itself, which can fall back to YouTube’s own transcript panel.',
+          'YouTube blocked the transcript request for this video (this can happen due to anti-bot protection on some videos). Try again in a moment, or use the "📝 Transcript" button on the video page itself, which can fall back to YouTube’s own transcript panel.',
       };
     }
-
-    return {
-      ok: true,
-      videoId: videoId,
-      title: (playerResponse.videoDetails && playerResponse.videoDetails.title) || '',
-      language: track.languageCode,
-      languageName: trackDisplayName(track),
-      isAutoGenerated: track.kind === 'asr',
-      availableLanguages: tracks.map((t) => ({
-        code: t.languageCode,
-        name: trackDisplayName(t),
-        isAsr: t.kind === 'asr',
-      })),
-      events: events,
-    };
   }
 
   // ---- Formatting helpers ------------------------------------------------------
@@ -308,10 +472,19 @@
     extractVideoId,
     buildWatchUrl,
     fetchWatchHtml,
+    extractBalancedJson,
+    extractJsonAssignedTo,
+    extractJsonValueForKey,
     extractPlayerResponse,
+    extractInitialData,
+    extractInnertubeApiKey,
+    extractInnertubeContext,
+    deepFindAll,
     getCaptionTracks,
     pickBestTrack,
     fetchTranscriptJson3,
+    findTranscriptParams,
+    fetchTranscriptViaInnertube,
     getTranscriptForUrl,
     formatTimestamp,
     toPlainText,

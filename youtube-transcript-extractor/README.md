@@ -22,40 +22,73 @@ with `&fmt=json3` appended returns the transcript as JSON: a list of
 `events`, each with a start time (`tStartMs`), duration (`dDurationMs`), and
 one or more text segments (`segs[].utf8`).
 
-This extension:
+This extension tries **three tiers**, in order, stopping at the first that
+succeeds. Tiers 1 and 2 both live in `lib/transcript-core.js` and run from
+either the content script or the popup; tier 3 is content-script-only.
 
-1. Fetches the watch page's own HTML (`fetch(watchUrl)`).
-2. Extracts the `ytInitialPlayerResponse` JSON with a brace-balanced scan
+### Tier 1 — direct `timedtext` fetch
+
+1. Fetch the watch page's own HTML (`fetch(watchUrl)`).
+2. Extract the `ytInitialPlayerResponse` JSON with a brace-balanced scan
    (a regex alone isn't safe here — the JSON blob contains nested `{}` inside
    string values, which a naive regex would truncate on).
-3. Picks the best caption track (prefers a manually authored track in the
-   user's language, then any manual track, then auto-generated).
-4. Fetches that track's `baseUrl&fmt=json3` and parses it into
+3. Pick the best caption track from
+   `captions.playerCaptionsTracklistRenderer.captionTracks` (prefers a
+   manually authored track in the user's language, then any manual track,
+   then auto-generated).
+4. Fetch that track's `baseUrl&fmt=json3` and parse it into
    `{ startMs, durMs, text }` segments.
 
-None of this touches the `<video>` element or requires playback — it is
-pure data fetched independently of the player.
+This is fast and needs nothing beyond the caption track list. Its
+weakness: Google has been rolling out a **"Proof of Origin Token" (PoToken)
+requirement** on some caption URLs during 2025–2026 (a query param like
+`exp=xpe`). When a track is gated this way, the endpoint returns an **HTTP
+200 with an empty body** instead of a normal error — which is exactly what
+you hit. Tier 1 detects the empty body and treats it as a failure so it can
+fall through to tier 2, rather than reporting a misleading "no transcript."
 
-### Fallback: YouTube's own transcript panel
+### Tier 2 — the `youtubei/v1/get_transcript` endpoint
 
-YouTube has tightened anti-bot protection on the `timedtext` endpoint during
-2025–2026 (a "Proof of Origin Token" / PoToken requirement now appears on
-some caption track URLs, which can return an HTTP 200 with an **empty
-body** to programmatic requests). When the direct fetch above fails, the
-content script (only — this fallback needs a live page, so it isn't
-available from the popup's "Paste URL" tab) falls back to:
+This is the same internal API that fires when a real user clicks YouTube's
+own "Show transcript" button — and, per YouTube's current anti-bot
+behavior, it is **not** gated by the same PoToken check that blocks tier 1.
+Everything it needs is already sitting in the exact same watch-page HTML
+fetched for tier 1, so this costs no extra request and no DOM interaction:
 
-1. Clicking YouTube's own "Show transcript" button (either the one under
-   the description, or via the "⋮ More actions" menu).
-2. Waiting for YouTube's native transcript panel
+1. Extract `ytInitialData`, `INNERTUBE_API_KEY`, and `INNERTUBE_CONTEXT`
+   from the HTML (same brace-balanced technique as tier 1).
+2. Recursively search `ytInitialData` for any `getTranscriptEndpoint.params`
+   value — a *recursive* search rather than a hardcoded path, because
+   YouTube reshuffles the nesting around this value far more often than it
+   renames the key itself.
+3. `POST https://www.youtube.com/youtubei/v1/get_transcript?key=<API_KEY>`
+   with `{ context, params }` as the body.
+4. Recursively collect every `transcriptSegmentRenderer` in the response
+   (again by key, not by path) and read `snippet.runs[].text`, `startMs`,
+   `endMs` off each one.
+
+Trade-off: tier 2 returns whichever language YouTube's UI defaults to — it
+can't target a specific language the way tier 1's track picker can.
+
+Neither tier 1 nor tier 2 touches the `<video>` element or requires
+playback — both are pure data fetches, independent of the player.
+
+### Tier 3 (content script only) — YouTube's own transcript panel
+
+If both fetch-based tiers fail, the content script falls back to driving
+YouTube's own UI directly, which only a live tab can do (not available from
+the popup's "Paste URL" flow):
+
+1. Click YouTube's own "Show transcript" button (either the one under the
+   description, or via the "⋮ More actions" menu).
+2. Wait for YouTube's native transcript panel
    (`ytd-transcript-segment-list-renderer`) to populate.
-3. Scraping the rendered `ytd-transcript-segment-renderer` rows for their
+3. Scrape the rendered `ytd-transcript-segment-renderer` rows for their
    timestamp and text.
 
-This piggybacks on a request YouTube's own frontend makes with its own
-session/token, so it keeps working in cases where a direct fetch is
-blocked — at the cost of being slower and dependent on YouTube's current
-transcript-panel DOM structure.
+This is the slowest and most fragile tier (see Known fragility below), but
+it's also the most resilient to anti-bot blocking, since it's a real click
+that makes YouTube's own frontend do the request with its own session.
 
 ## Permissions (Manifest V3)
 
@@ -102,26 +135,32 @@ without playing the video." Concretely:
 
 - **`ytInitialPlayerResponse`'s shape can change without notice.** If
   YouTube renames or restructures `captions.playerCaptionsTracklistRenderer`,
-  the primary extraction path breaks until selectors/paths are updated.
-- **The `timedtext` endpoint can be blocked or throttled.** As of 2026,
-  Google has begun requiring a "Proof of Origin Token" on some caption URLs
-  (a query param like `exp=xpe`); requests without a valid token get an
-  empty 200 response instead of an error, which is exactly the "TIMEDTEXT
-  blocked" case this extension detects and reports (falling back to the
-  transcript-panel scrape in the content script).
-- **The DOM-fallback selectors are equally unofficial** (`ytd-transcript-*`
-  elements, `.segment-timestamp`, `.segment-text`, the "More actions" menu)
-  and will need updating whenever YouTube redesigns the transcript panel or
-  video-page action bar.
-- **No official rate-limit guidance exists.** Heavy, automated, or
-  scripted use is far more likely to be throttled/blocked than the
-  occasional manual click a real user makes from the page — this extension
-  is built for interactive, on-demand use, not bulk scraping.
+  tier 1 breaks until that path is updated.
+- **The `timedtext` endpoint (tier 1) can be blocked or throttled**, as
+  described above (PoToken / `exp=xpe`). This is now common enough that
+  tier 2 exists specifically to route around it, not as a rare edge case.
+- **The InnerTube API (tier 2) is just as unofficial** — it's YouTube's
+  internal web-client API, not a published one, and both the request shape
+  (`context`/`params`) and response shape
+  (`transcriptSegmentRenderer.snippet.runs[].text`) could change. The
+  recursive-by-key-name search (`deepFindAll` in `transcript-core.js`)
+  makes this more resilient to nesting changes than a hardcoded path would
+  be, but a key rename would still break it.
+- **The tier-3 DOM-fallback selectors are equally unofficial**
+  (`ytd-transcript-*` elements, `.segment-timestamp`, `.segment-text`, the
+  "More actions" menu) and will need updating whenever YouTube redesigns
+  the transcript panel or video-page action bar.
+- **No official rate-limit guidance exists for any tier.** Heavy,
+  automated, or scripted use is far more likely to be throttled/blocked
+  than the occasional manual click a real user makes from the page — this
+  extension is built for interactive, on-demand use, not bulk scraping.
 - If everything above changes, the visible symptom is always one of the
   explicit error messages this extension surfaces (never a silent wrong
   answer) — see `lib/transcript-core.js` error codes: `NO_PLAYER_RESPONSE`,
-  `NO_CAPTIONS`, `TIMEDTEXT_BLOCKED`, `UNPLAYABLE`, `FETCH_FAILED`,
-  `INVALID_URL`.
+  `NO_CAPTIONS`, `TIMEDTEXT_BLOCKED` (now covers "both fetch tiers failed"),
+  `UNPLAYABLE`, `FETCH_FAILED`, `INVALID_URL`. A successful result also
+  carries `sourceTier: 'timedtext' | 'innertube'`, or `sourceFallback: true`
+  for the tier-3 DOM scrape, so you can always tell which tier answered.
 
 ## File structure
 
@@ -129,15 +168,17 @@ without playing the video." Concretely:
 youtube-transcript-extractor/
 ├── manifest.json          Manifest V3 config
 ├── lib/
-│   └── transcript-core.js Shared extraction logic (video ID parsing, HTML
-│                           fetch, ytInitialPlayerResponse parsing, timedtext
-│                           fetch/parse, formatting). Loaded by both the
-│                           content script and the popup — no build step.
+│   └── transcript-core.js Shared extraction logic: video ID parsing, HTML
+│                           fetch, tier 1 (ytInitialPlayerResponse + direct
+│                           timedtext fetch), tier 2 (youtubei/v1/get_transcript
+│                           via ytInitialData + INNERTUBE_API_KEY/CONTEXT),
+│                           and formatting. Loaded by both the content
+│                           script and the popup — no build step.
 ├── content.js              Injected on youtube.com. Adds the floating
 │                           "📝 Transcript" button + in-page panel (Shadow
 │                           DOM, so YouTube's CSS can't clash with it).
-│                           Also handles the transcript-panel DOM fallback
-│                           and responds to messages from the popup.
+│                           Also implements tier 3 (transcript-panel DOM
+│                           scrape) and responds to messages from the popup.
 ├── popup.html/.css/.js     Extension popup: "Current Tab" and "Paste URL"
 │                           tabs, transcript display, copy/download actions.
 └── icons/                  16/48/128px icons.
@@ -163,13 +204,26 @@ youtube-transcript-extractor/
 ## Testing notes
 
 This sandbox's network egress is allowlisted and does not include
-`youtube.com`, so the live `fetch()` paths could not be exercised
-end-to-end from here. What *was* verified locally: video-ID parsing from
-every supported URL shape, the brace-balanced JSON extraction against
-synthetic HTML containing a nested/tricky JSON blob (including a `}`
-character inside a string value, which a naive regex would mis-parse),
-manual-vs-auto-generated track preference scoring, and timestamp
-formatting — all against Node, with no browser required. Please do a real
-test in Chrome/Brave against a few videos (one with manual captions, one
-auto-generated-only, one with no captions, one private/unavailable) before
-relying on it.
+`youtube.com`, so the live `fetch()` paths could not be exercised against
+the real site from here. What *was* verified locally, in Node, with no
+browser required:
+
+- video-ID parsing from every supported URL shape
+- the brace-balanced JSON extraction against synthetic HTML containing a
+  nested/tricky JSON blob (including a `}` character inside a string value,
+  which a naive regex would mis-parse)
+- manual-vs-auto-generated track preference scoring, and timestamp formatting
+- tier 2's prerequisite extraction (`ytInitialData`, `INNERTUBE_API_KEY`,
+  `INNERTUBE_CONTEXT`, `getTranscriptEndpoint.params`) against synthetic
+  HTML mirroring YouTube's real structure
+- the full `getTranscriptForUrl` orchestration end-to-end with a mocked
+  `fetch`, specifically simulating the PoToken-blocked case (tier 1 returns
+  an empty 200 body) and confirming it falls through to tier 2 and returns
+  a correct transcript, and separately confirming that when *both* tiers
+  fail the function reports `TIMEDTEXT_BLOCKED` (which is what triggers
+  tier 3 in the content script)
+
+Please still do a real test in Chrome/Brave against a few videos (one with
+manual captions, one auto-generated-only, one with no captions, one
+private/unavailable, and ideally one you've confirmed shows the PoToken
+symptom) before relying on it.
